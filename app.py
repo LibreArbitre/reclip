@@ -1,5 +1,7 @@
 import os
+import re
 import sys
+import time
 import uuid
 import glob
 import json
@@ -18,6 +20,27 @@ DOWNLOAD_DIR = os.path.join(os.path.dirname(__file__), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 jobs = {}
+jobs_lock = threading.Lock()
+
+
+def _env_int(name, default, minimum=1):
+    try:
+        return max(minimum, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Downloads running at the same time; the others wait for a free slot
+MAX_CONCURRENT = _env_int("RECLIP_MAX_CONCURRENT", 3)
+# Jobs accepted but not finished (running + waiting); beyond that: HTTP 429
+MAX_PENDING = _env_int("RECLIP_MAX_PENDING", 20)
+# Files and finished jobs are deleted after this many hours
+RETENTION_SECONDS = _env_int("RECLIP_RETENTION_HOURS", 3) * 3600
+CLEANUP_INTERVAL = 600
+
+download_slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+FORMAT_ID_RE = re.compile(r"[A-Za-z0-9_.=-]{1,80}")
 
 AUDIO_FORMATS = ["mp3", "aac", "opus", "flac", "wav", "m4a"]
 
@@ -40,6 +63,76 @@ def _clean_url(raw):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
     return url
+
+
+def _clean_format_id(raw):
+    """Return the format id if it looks like a yt-dlp format id, else None."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = str(raw)
+    if isinstance(raw, str) and FORMAT_ID_RE.fullmatch(raw):
+        return raw
+    return None
+
+
+def parse_ytdlp_json(stdout):
+    """Parse yt-dlp ``-j`` output: one JSON object per line.
+
+    Some extractors emit several videos even with ``--no-playlist``; a plain
+    ``json.loads`` then fails with "Extra data". Return the first object.
+    """
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line:
+            return json.loads(line)
+    raise ValueError("yt-dlp returned no data")
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def cleanup_expired(now=None):
+    """Drop finished jobs and downloaded files older than the retention."""
+    now = now or time.time()
+    limit = now - RETENTION_SECONDS
+    with jobs_lock:
+        expired = [
+            (job_id, job) for job_id, job in jobs.items()
+            if job["status"] != "downloading" and job.get("finished", now) < limit
+        ]
+        for job_id, _ in expired:
+            del jobs[job_id]
+        known = {job.get("file") for job in jobs.values()}
+        active = tuple(
+            job_id + "." for job_id, job in jobs.items() if job["status"] == "downloading"
+        )
+    for _, job in expired:
+        if job.get("file"):
+            _remove_quietly(job["file"])
+    # Files left by a previous run of the app, or by a failed download
+    for path in glob.glob(os.path.join(DOWNLOAD_DIR, "*")):
+        if path in known or (active and os.path.basename(path).startswith(active)):
+            continue
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _cleanup_loop():
+    while True:
+        try:
+            cleanup_expired()
+        except Exception as e:  # never let the janitor thread die
+            print(f"cleanup error: {e}", file=sys.stderr)
+        time.sleep(CLEANUP_INTERVAL)
+
+
+threading.Thread(target=_cleanup_loop, daemon=True, name="reclip-cleanup").start()
 
 
 def _cookie_to_tmp(cookie_content):
@@ -93,6 +186,15 @@ def _cleanup_cookie(path):
 
 def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cookie_content=None):
     job = jobs[job_id]
+    # Wait for a free slot: the job stays "downloading" for the client meanwhile
+    with download_slots:
+        try:
+            _run_download(job, job_id, url, format_choice, format_id, audio_format, cookie_content)
+        finally:
+            job["finished"] = time.time()
+
+
+def _run_download(job, job_id, url, format_choice, format_id, audio_format, cookie_content):
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
     cmd = ["yt-dlp", "--no-playlist", "--remote-components", "ejs:npm", "-o", out_template]
@@ -117,8 +219,6 @@ def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cook
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if cookie_path:
-            _cleanup_cookie(cookie_path)
         if result.returncode != 0:
             job["status"] = "error"
             job["error"] = result.stderr.strip().split("\n")[-1]
@@ -140,26 +240,29 @@ def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cook
 
         for f in files:
             if f != chosen:
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+                _remove_quietly(f)
 
-        job["status"] = "done"
         job["file"] = chosen
         ext = os.path.splitext(chosen)[1]
         title = job.get("title", "").strip()
         if title:
-            safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:20].strip()
+            safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:100].strip()
             job["filename"] = f"{safe_title}{ext}" if safe_title else os.path.basename(chosen)
         else:
             job["filename"] = os.path.basename(chosen)
+        job["status"] = "done"
     except subprocess.TimeoutExpired:
         job["status"] = "error"
         job["error"] = "Download timed out (5 min limit)"
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e)
+    finally:
+        # Session cookies must never outlive the yt-dlp call, even on timeout
+        _cleanup_cookie(cookie_path)
+        if job["status"] != "done":
+            for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*")):
+                _remove_quietly(f)
 
 
 @app.route("/")
@@ -186,12 +289,10 @@ def get_info():
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if cookie_path:
-            _cleanup_cookie(cookie_path)
         if result.returncode != 0:
             return jsonify({"error": result.stderr.strip().split("\n")[-1]}), 400
 
-        info = json.loads(result.stdout)
+        info = parse_ytdlp_json(result.stdout)
 
         # Build quality options — group by height+codec, keep best tbr per group
         best_by_key = {}
@@ -225,6 +326,9 @@ def get_info():
         return jsonify({"error": "Timed out fetching video info"}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 400
+    finally:
+        # Session cookies must never outlive the yt-dlp call, even on timeout
+        _cleanup_cookie(cookie_path)
 
 
 @app.route("/api/download", methods=["POST"])
@@ -232,9 +336,11 @@ def start_download():
     data = request.get_json(silent=True) or {}
     url = _clean_url(data.get("url"))
     format_choice = data.get("format", "video")
-    format_id = data.get("format_id")
+    format_id = _clean_format_id(data.get("format_id"))
     audio_format = data.get("audio_format", "mp3")
     title = data.get("title", "")
+    if not isinstance(title, str):
+        title = ""
     cookie_content = data.get("cookie")
 
     if not url:
@@ -244,7 +350,11 @@ def start_download():
         audio_format = "mp3"
 
     job_id = uuid.uuid4().hex[:10]
-    jobs[job_id] = {"status": "downloading", "url": url, "title": title}
+    with jobs_lock:
+        pending = sum(1 for j in jobs.values() if j["status"] == "downloading")
+        if pending >= MAX_PENDING:
+            return jsonify({"error": "Too many downloads in progress, try again in a minute"}), 429
+        jobs[job_id] = {"status": "downloading", "url": url, "title": title}
 
     thread = threading.Thread(
         target=run_download,
@@ -271,7 +381,7 @@ def check_status(job_id):
 @app.route("/api/file/<job_id>")
 def download_file(job_id):
     job = jobs.get(job_id)
-    if not job or job["status"] != "done":
+    if not job or job["status"] != "done" or not os.path.isfile(job.get("file", "")):
         return jsonify({"error": "File not ready"}), 404
     return send_file(job["file"], as_attachment=True, download_name=job.get("filename"))
 

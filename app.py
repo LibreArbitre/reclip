@@ -6,6 +6,7 @@ import json
 import subprocess
 import tempfile
 import threading
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, send_file, render_template
 
 # Force stdout/stderr flush for Docker logging
@@ -19,6 +20,26 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 jobs = {}
 
 AUDIO_FORMATS = ["mp3", "aac", "opus", "flac", "wav", "m4a"]
+
+
+def _clean_url(raw):
+    """Return the URL if it is a plain http(s) URL, else None.
+
+    The URL ends up on the yt-dlp command line: anything that is not an
+    http(s) URL (in particular a value starting with "-") is rejected.
+    """
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return url
 
 
 def _cookie_to_tmp(cookie_content):
@@ -91,7 +112,8 @@ def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cook
     else:
         cmd += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
 
-    cmd.append(url)
+    # "--" ends option parsing: the URL can never be read as a yt-dlp flag
+    cmd += ["--", url]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -147,18 +169,20 @@ def index():
 
 @app.route("/api/info", methods=["POST"])
 def get_info():
-    data = request.json
-    url = data.get("url", "").strip()
+    data = request.get_json(silent=True) or {}
+    url = _clean_url(data.get("url"))
     if not url:
-        return jsonify({"error": "No URL provided"}), 400
+        return jsonify({"error": "Invalid or missing URL (http/https only)"}), 400
 
-    cmd = ["yt-dlp", "--no-playlist", "--remote-components", "ejs:npm", "-j", url]
+    cmd = ["yt-dlp", "--no-playlist", "--remote-components", "ejs:npm", "-j"]
     cookie_content = data.get("cookie")
     cookie_path = None
     if cookie_content:
         cookie_path = _cookie_to_tmp(cookie_content)
         if cookie_path:
             cmd += ["--cookies", cookie_path]
+    # "--" ends option parsing: the URL can never be read as a yt-dlp flag
+    cmd += ["--", url]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -205,8 +229,8 @@ def get_info():
 
 @app.route("/api/download", methods=["POST"])
 def start_download():
-    data = request.json
-    url = data.get("url", "").strip()
+    data = request.get_json(silent=True) or {}
+    url = _clean_url(data.get("url"))
     format_choice = data.get("format", "video")
     format_id = data.get("format_id")
     audio_format = data.get("audio_format", "mp3")
@@ -214,7 +238,7 @@ def start_download():
     cookie_content = data.get("cookie")
 
     if not url:
-        return jsonify({"error": "No URL provided"}), 400
+        return jsonify({"error": "Invalid or missing URL (http/https only)"}), 400
 
     if audio_format not in AUDIO_FORMATS:
         audio_format = "mp3"

@@ -190,6 +190,9 @@ def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cook
     with download_slots:
         try:
             _run_download(job, job_id, url, format_choice, format_id, audio_format, cookie_content)
+        except Exception as e:  # a job must never stay "downloading" forever
+            job["status"] = "error"
+            job["error"] = str(e)
         finally:
             job["finished"] = time.time()
 

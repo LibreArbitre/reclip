@@ -51,6 +51,16 @@ services:
     restart: unless-stopped
 ```
 
+Optional environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RECLIP_MAX_CONCURRENT` | 3 | downloads running at the same time |
+| `RECLIP_MAX_PENDING` | 20 | downloads accepted but not finished; beyond that the API answers 429 |
+| `RECLIP_RETENTION_HOURS` | 3 | downloaded files are deleted after this delay |
+
+The container runs gunicorn as an unprivileged user.
+
 ## Usage
 
 1. Paste one or more video URLs into the input box

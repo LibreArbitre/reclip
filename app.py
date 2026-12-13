@@ -184,12 +184,12 @@ def _cleanup_cookie(path):
             pass
 
 
-def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cookie_content=None):
+def run_download(job_id, url, format_choice, format_id, audio_format="mp3", audio_format_id=None, cookie_content=None):
     job = jobs[job_id]
     # Wait for a free slot: the job stays "downloading" for the client meanwhile
     with download_slots:
         try:
-            _run_download(job, job_id, url, format_choice, format_id, audio_format, cookie_content)
+            _run_download(job, job_id, url, format_choice, format_id, audio_format, audio_format_id, cookie_content)
         except Exception as e:  # a job must never stay "downloading" forever
             job["status"] = "error"
             job["error"] = str(e)
@@ -197,7 +197,7 @@ def run_download(job_id, url, format_choice, format_id, audio_format="mp3", cook
             job["finished"] = time.time()
 
 
-def _run_download(job, job_id, url, format_choice, format_id, audio_format, cookie_content):
+def _run_download(job, job_id, url, format_choice, format_id, audio_format, audio_format_id, cookie_content):
     out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
     cmd = ["yt-dlp", "--no-playlist", "--remote-components", "ejs:npm", "-o", out_template]
@@ -213,7 +213,11 @@ def _run_download(job, job_id, url, format_choice, format_id, audio_format, cook
         safe_audio_fmt = audio_format if audio_format in AUDIO_FORMATS else "mp3"
         cmd += ["-x", "--audio-format", safe_audio_fmt]
     elif format_id:
-        cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", "mp4"]
+        # Use specific audio format ID if provided, otherwise fallback to bestaudio
+        if audio_format_id:
+            cmd += ["-f", f"{format_id}+{audio_format_id}/best", "--merge-output-format", "mp4"]
+        else:
+            cmd += ["-f", f"{format_id}+bestaudio/best", "--merge-output-format", "mp4"]
     else:
         cmd += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
 
@@ -318,12 +322,44 @@ def get_info():
                 "codec": codec_label,
             })
 
+        # Build audio-only format options — deduplicate by codec, keep best bitrate
+        audio_formats = []
+        codec_best = {}  # track best bitrate per codec
+        for f in info.get("formats", []):
+            vcodec = f.get("vcodec", "none")
+            acodec = f.get("acodec", "none")
+            if vcodec == "none" and acodec != "none":
+                abr = f.get("abr") or f.get("tbr") or 0
+                # Normalize codec name (opus, mp4a, etc)
+                codec_key = acodec.lower().split(".")[0] if acodec else "unknown"
+                # Keep only the best bitrate per codec
+                if codec_key not in codec_best or abr > codec_best[codec_key]["abr"]:
+                    codec_best[codec_key] = {
+                        "id": f["format_id"],
+                        "codec": codec_key,
+                        "abr": int(abr) if abr else 0,
+                    }
+
+        # Build clean list (max 4-5 options)
+        for codec_key, data in sorted(codec_best.items(), key=lambda x: -x[1]["abr"]):
+            label = f"{codec_key}" if data["abr"] == 0 else f"{codec_key} {data['abr']}kb"
+            audio_formats.append({
+                "id": data["id"],
+                "codec": codec_key,
+                "abr": data["abr"],
+                "label": label,
+            })
+
+        # Limit to top 4 options
+        audio_formats = audio_formats[:4]
+
         return jsonify({
             "title": info.get("title", ""),
             "thumbnail": info.get("thumbnail", ""),
             "duration": info.get("duration"),
             "uploader": info.get("uploader", ""),
             "formats": formats,
+            "audio_formats": audio_formats,
         })
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Timed out fetching video info"}), 400
@@ -341,6 +377,7 @@ def start_download():
     format_choice = data.get("format", "video")
     format_id = _clean_format_id(data.get("format_id"))
     audio_format = data.get("audio_format", "mp3")
+    audio_format_id = _clean_format_id(data.get("audio_format_id"))
     title = data.get("title", "")
     if not isinstance(title, str):
         title = ""
@@ -361,7 +398,7 @@ def start_download():
 
     thread = threading.Thread(
         target=run_download,
-        args=(job_id, url, format_choice, format_id, audio_format, cookie_content),
+        args=(job_id, url, format_choice, format_id, audio_format, audio_format_id, cookie_content),
     )
     thread.daemon = True
     thread.start()
